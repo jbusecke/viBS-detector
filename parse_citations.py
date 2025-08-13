@@ -1,8 +1,13 @@
 import argparse
 import json
+import os
 import re
 import requests
 import unicodedata
+
+# ---------------------------
+# String helpers
+# ---------------------------
 
 def normalize_string(s):
     """Normalizes a string by converting to lowercase, removing diacritics, and non-alphanumeric characters."""
@@ -16,9 +21,214 @@ def normalize_string(s):
     s = re.sub(r'[^a-z0-9\s]', '', s.lower())
     return s
 
-def parse_citations(input_file, output_file):
+# ---------------------------
+# Heuristic parsing helpers
+# ---------------------------
+
+URL_PATTERN = re.compile(r"https?://\S+", re.IGNORECASE)
+YEAR_PATTERN = re.compile(r"\b(19|20)\d{2}\b")
+
+
+def split_authors(authors_str):
+    """Split an author string into a list of names.
+    Tries to preserve patterns like 'Last, F.' or 'Last, First M.' as single authors.
+    """
+    if not authors_str:
+        return []
+    s = authors_str.strip()
+    # Remove trailing 'et al.'
+    s = re.sub(r"\bet\.?\s*al\.?\b", "", s, flags=re.IGNORECASE)
+    # Normalize connectors
+    s = re.sub(r"\s+(?:&|and)\s+", ", ", s, flags=re.IGNORECASE)
+    # First, if semicolons exist, treat them as definitive separators
+    if ";" in s:
+        raw = [p.strip().strip('.') for p in s.split(";") if p.strip()]
+        return [r for r in raw if r]
+    # Otherwise, tokenize by commas and group pairs where the second token looks like initials/names
+    tokens = [t.strip() for t in s.split(",")]
+    authors = []
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+        # A token looks like initials/name part if it is short or mostly initials (e.g., 'J.', 'J P', 'John P.')
+        def looks_like_name_tail(x):
+            if not x:
+                return False
+            x = x.strip()
+            # Allow combinations of capitalized words and initials with periods
+            return bool(re.match(r"^([A-Z][a-z\-']+|[A-Z]\.)+(?:\s+[A-Z][a-z\-']+|\s*[A-Z]\.)*$", x))
+
+        if nxt and looks_like_name_tail(nxt):
+            author = f"{t}, {nxt}".strip().strip('.')
+            authors.append(author)
+            i += 2
+        else:
+            if t:
+                authors.append(t.strip().strip('.'))
+            i += 1
+    # Remove empties
+    return [a for a in authors if a]
+
+
+def parse_reference_heuristic(full_reference):
+    """Best-effort parsing of a reference string into structured fields when Crossref is not used or fails."""
+    # URL(s)
+    urls = URL_PATTERN.findall(full_reference)
+    url = urls[0] if urls else None
+
+    # DOI from raw string
+    doi = extract_doi(full_reference)
+
+    # Year: prefer year in parentheses like (2020)
+    year = None
+    m_paren_year = re.search(r"\((\d{4})\)", full_reference)
+    if m_paren_year:
+        year = m_paren_year.group(1)
+    else:
+        m = YEAR_PATTERN.search(full_reference)
+        if m:
+            year = m.group(0)
+
+    # Try to capture authors before the year
+    authors = []
+    if year:
+        m = re.match(rf"^(?P<authors>.+?)\s*[\(\[]?{year}[\)\]]?", full_reference)
+        if m:
+            authors_text = m.group('authors')
+            # Trim leading numerals/bullets
+            authors_text = re.sub(r"^\s*\d+\.?\s*", "", authors_text)
+            authors = split_authors(authors_text)
+
+    # Title: often between year and the next period.
+    title = None
+    if year:
+        # After year close paren + period
+        m = re.search(rf"\b{year}\b\)?\.?\s*(?P<title>[^\.]+?)\.", full_reference)
+        if m:
+            title = m.group('title').strip()
+    if not title:
+        # Fallback: take the first sentence after any author list chunk
+        parts = [p.strip() for p in re.split(r"\.\s+", full_reference) if p.strip()]
+        if len(parts) > 1:
+            title = parts[1]
+
+    # Journal, volume, issue, pages/article id: heuristic after title
+    journal = None
+    volume = None
+    issue = None
+    pages = None
+    article_id = None
+
+    # Try to locate segment after the title period
+    if title and title in full_reference:
+        tail = full_reference.split(title, 1)[-1]
+        # Remove leading punctuation and spaces
+        tail = re.sub(r"^[\s\.,;:-]+", " ", tail).strip()
+        # The journal is often the next token before a comma or period
+        m = re.match(r"(?P<journal>[^\.,]+)", tail)
+        if m:
+            journal = m.group('journal').strip()
+        # Volume/issue like 12(3) or 12
+        m = re.search(r"(?P<vol>\d+)\s*\((?P<iss>\d+)\)", tail)
+        if m:
+            volume = m.group('vol')
+            issue = m.group('iss')
+        else:
+            m = re.search(r"\bvol\.?\s*(?P<vol>\d+)|\b(?P<vol2>\d{1,4})\b", tail, re.IGNORECASE)
+            if m:
+                volume = m.group('vol') or m.group('vol2')
+        # Pages or article id: ranges like 123-145, 123–145, or e12345
+        m = re.search(r"(?P<pages>\b\d+\s*[–-]\s*\d+\b)", tail)
+        if m:
+            pages = m.group('pages').replace('–', '-')
+        else:
+            m = re.search(r"\b(e|art\.?|article)\s*[-\s]?\s*(?P<aid>[A-Za-z]?\d+)\b", tail, re.IGNORECASE)
+            if m:
+                article_id = m.group('aid')
+
+    return {
+        'authors': authors,
+        'year': year,
+        'title': title,
+        'journal': journal,
+        'volume': volume,
+        'issue': issue,
+        'pages': pages,
+        'article_id': article_id,
+        'url': url,
+        'doi': doi,
+    }
+
+
+def fields_from_crossref(metadata):
+    """Map Crossref message fields into our normalized structure."""
+    if not metadata:
+        return {}
+    # Authors
+    authors = []
+    for a in metadata.get('author', []) or []:
+        given = a.get('given') or ''
+        family = a.get('family') or ''
+        name = (family + (', ' + given if given else '')).strip(', ')
+        if name:
+            authors.append(name)
+    # Year
+    year = None
+    for key in ['published-print', 'published-online', 'issued']:
+        if key in metadata and metadata[key].get('date-parts'):
+            year = str(metadata[key]['date-parts'][0][0])
+            break
+    # Fields
+    title = None
+    if isinstance(metadata.get('title'), list) and metadata['title']:
+        title = metadata['title'][0]
+    journal = None
+    if isinstance(metadata.get('container-title'), list) and metadata['container-title']:
+        journal = metadata['container-title'][0]
+    volume = metadata.get('volume')
+    issue = metadata.get('issue')
+    pages = metadata.get('page')
+    article_id = metadata.get('article-number') or metadata.get('article')
+    url = metadata.get('URL')
+    doi = metadata.get('DOI')
+    publisher = metadata.get('publisher')
+
+    return {
+        'authors': authors,
+        'year': year,
+        'title': title,
+        'journal': journal,
+        'volume': volume,
+        'issue': issue,
+        'pages': pages,
+        'article_id': article_id,
+        'url': url,
+        'doi': doi,
+        'publisher': publisher,
+    }
+
+
+def merge_fields(primary, fallback):
+    """Merge two field dicts, preferring non-empty values from primary."""
+    out = dict(fallback or {})
+    for k, v in (primary or {}).items():
+        if v not in (None, "", [], {}):
+            out[k] = v
+    return out
+
+
+def derive_missing_json_path(output_file):
+    base, ext = os.path.splitext(output_file)
+    if ext:
+        return f"{base}_missing_core.json"
+    return f"{output_file}.missing_core.json"
+
+
+def parse_citations(input_file, output_file, parse_only=False, emit_missing_json=False):
     parsed_references = []
     references_without_doi = []
+    missing_core_records = []  # records missing authors or year
 
     with open(input_file, 'r', encoding='utf-8') as f:
         for line in f:
@@ -26,8 +236,23 @@ def parse_citations(input_file, output_file):
             if not full_reference:
                 continue
 
-            doi = extract_doi(full_reference)
+            # Heuristic parse first
+            heuristic = parse_reference_heuristic(full_reference)
+            doi = heuristic.get('doi')
             metadata = None
+
+            if parse_only:
+                record = {
+                    'full_reference': full_reference,
+                    'source': 'heuristic',
+                    **heuristic,
+                    'metadata': None,
+                }
+                parsed_references.append(record)
+                if not record.get('authors') or not record.get('year'):
+                    missing_core_records.append(record)
+                continue
+
             found_doi_and_validated = False
 
             if doi:
@@ -46,25 +271,52 @@ def parse_citations(input_file, output_file):
                         doi = found_doi # Assign the found DOI
                         found_doi_and_validated = True
 
-            parsed_references.append({
+            # Build normalized record, prefer Crossref fields when available
+            crossref_fields = fields_from_crossref(metadata) if metadata else {}
+            combined = merge_fields(crossref_fields, heuristic)
+            # If Crossref found a different DOI, prefer it
+            if metadata and metadata.get('DOI'):
+                combined['doi'] = metadata.get('DOI')
+            # Ensure URL present from Crossref if available
+            if metadata and metadata.get('URL'):
+                combined['url'] = metadata.get('URL')
+
+            record = {
                 'full_reference': full_reference,
+                'source': 'crossref' if metadata else 'heuristic',
+                **combined,
                 'extracted_doi': doi,
-                'metadata': metadata
-            })
+                'metadata': metadata,
+            }
+
+            parsed_references.append(record)
 
             if not found_doi_and_validated:
                 references_without_doi.append(full_reference)
+            if not record.get('authors') or not record.get('year'):
+                missing_core_records.append(record)
 
     with open(output_file, 'w', encoding='utf-8') as f:
         json.dump(parsed_references, f, indent=4)
 
-    if references_without_doi:
-        print("\n--- References without a validated DOI after all attempts ---")
-        for ref in references_without_doi:
-            print(f"- {ref}")
-        print("------------------------------------------------------------")
-    else:
-        print("\nAll references successfully processed with a validated DOI.")
+    # Write output JSON
+    with open(output_file, 'w', encoding='utf-8') as f:
+        json.dump(parsed_references, f, indent=4, ensure_ascii=False)
+
+    # Optionally write missing-core JSON
+    if emit_missing_json and missing_core_records:
+        missing_json_path = derive_missing_json_path(output_file)
+        with open(missing_json_path, 'w', encoding='utf-8') as mf:
+            json.dump(missing_core_records, mf, indent=4, ensure_ascii=False)
+
+    if not parse_only:
+        if references_without_doi:
+            print("\n--- References without a validated DOI after all attempts ---")
+            for ref in references_without_doi:
+                print(f"- {ref}")
+            print("------------------------------------------------------------")
+        else:
+            print("\nAll references successfully processed with a validated DOI.")
 
 def extract_doi(reference_string):
     # Regex to find common DOI patterns
@@ -189,9 +441,18 @@ def validate_metadata(metadata, full_reference):
     return year_match and author_match
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description='Parse full citations from a text file and fetch metadata.')
-    parser.add_argument('input_file', type=str, help='The path to the input text file with one reference per line.')
-    parser.add_argument('output_file', type=str, help='The path to the output JSON file.')
+    parser = argparse.ArgumentParser(description='Parse references; enable Crossref lookups with --with-crossref.')
+    parser.add_argument('input_file', type=str, help='Path to the input text file with one reference per line.')
+    parser.add_argument('output_file', type=str, help='Path to the output JSON file.')
+    parser.add_argument('--with-crossref', '--crossref', dest='with_crossref', action='store_true',
+                        help='Enable Crossref lookups and validation (default is parse-only, no network).')
+    parser.add_argument('--emit-missing-json', dest='emit_missing_json', action='store_true',
+                        help='Also save a JSON file containing records missing authors or year.')
     args = parser.parse_args()
 
-    parse_citations(args.input_file, args.output_file)
+    parse_citations(
+        args.input_file,
+        args.output_file,
+        parse_only=(not args.with_crossref),
+        emit_missing_json=args.emit_missing_json,
+    )
