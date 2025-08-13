@@ -9,3 +9,9 @@ wheels/
 # Virtual environments
 .venv
 .DS_Store
+
+# Script outputs
+parsed_*.json
+*_missing_core.json
+*_missing_core.txt
+all_extracted_references.txt
